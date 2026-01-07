@@ -715,7 +715,7 @@
             <div class="modal-header" id="inModalTitle">ETF IN</div>
             <div class="modal-section">
                 <label>Scan all SNs (one per line or comma-separated):</label>
-                <textarea id="inInput" rows="10" placeholder="1835025000123&#10;1842045000012&#10;..."></textarea>
+                <textarea id="inInput" rows="10" placeholder="1835025000123&#10;1842045000012&#10;..." oninput="handleInInput()"></textarea>
             </div>
             <div class="comparison" id="inComparison" style="display: none;">
                 <div class="comparison-section">
@@ -929,26 +929,36 @@
         function openInModal() {
             document.getElementById('inModalTitle').textContent = `${currentStation} IN`;
             document.getElementById('inModal').classList.add('active');
-            document.getElementById('inInput').value = '';
+            document.getElementById('inInput').value = '';  // Luôn để trống khi mở modal
             document.getElementById('inComparison').style.display = 'none';
             document.getElementById('inValidationWarning').style.display = 'none';
             document.getElementById('inValidationWarning').innerHTML = '';
             inPreview = null;
             currentInSNs.clear();
             
-            // Load current trays at this station
+            // Load current trays at this station (chỉ để track nội bộ, không hiển thị)
             const stationTrays = allTrays.filter(t => t.current_station === currentStation);
             stationTrays.forEach(tray => currentInSNs.add(tray.serial_number));
-            
-            // Display current SNs in textarea
-            if (currentInSNs.size > 0) {
-                const allSNs = Array.from(currentInSNs).sort();
-                document.getElementById('inInput').value = allSNs.join('\n');
-            }
         }
 
         function closeInModal() {
             document.getElementById('inModal').classList.remove('active');
+        }
+
+        function handleInInput() {
+            const textarea = document.getElementById('inInput');
+            const value = textarea.value;
+            const lines = value.split('\n');
+            const lastLine = lines[lines.length - 1];
+            
+            // Nếu dòng cuối có đúng 13 chữ số (chỉ số, không có ký tự khác)
+            if (lastLine.length === 13 && /^\d+$/.test(lastLine)) {
+                // Tự động xuống dòng
+                textarea.value = value + '\n';
+                // Di chuyển cursor xuống dòng mới
+                const newLength = textarea.value.length;
+                textarea.setSelectionRange(newLength, newLength);
+            }
         }
 
         function validateSNs(input) {

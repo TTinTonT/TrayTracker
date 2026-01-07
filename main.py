@@ -25,12 +25,33 @@ class Tray(Base):
     current_station = Column(String)  # "ETF" or "MTF"
     verified_by_etf = Column(String, default="false")  # "true" or "false"
     verified_by_mtf = Column(String, default="false")  # "true" or "false"
+    pending_verification_from = Column(String, default=None)  # Track which station OUT from, waiting for IN to verify
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
     history = Column(String, default="[]")  # JSON array of station movements
 
 # Create tables
 Base.metadata.create_all(bind=engine)
+
+# Migration: Add pending_verification_from column if it doesn't exist
+def migrate_add_pending_verification():
+    """Add pending_verification_from column to existing database"""
+    from sqlalchemy import inspect, text
+    inspector = inspect(engine)
+    columns = [col['name'] for col in inspector.get_columns('trays')]
+    
+    if 'pending_verification_from' not in columns:
+        with engine.connect() as conn:
+            conn.execute(text('ALTER TABLE trays ADD COLUMN pending_verification_from VARCHAR'))
+            conn.commit()
+        print("Migration: Added pending_verification_from column")
+
+# Run migration
+try:
+    migrate_add_pending_verification()
+except Exception as e:
+    print(f"Migration note: {e}")
+    print("If this is a new database, the column will be created automatically.")
 
 # Pydantic models
 class TrayScan(BaseModel):
@@ -130,27 +151,27 @@ async def scan_in(scan: TrayScan, db: Session = Depends(get_db)):
             old_station = tray.current_station
             tray.current_station = scan.station
             
-            # Update verification - mark as verified by this station
-            if scan.station == "ETF":
+            # Logic verify: chỉ verify khi OUT từ station A và IN vào station B (A != B)
+            if tray.pending_verification_from and tray.pending_verification_from != scan.station:
+                # Tray đã OUT từ pending_verification_from và đang IN vào station khác -> VERIFY
                 tray.verified_by_etf = "true"
-            elif scan.station == "MTF":
                 tray.verified_by_mtf = "true"
-            
-            # Check if this is a verification scan (tray was moved from other station)
-            # If tray was at a different station, this is a verification scan
-            if old_station and old_station != scan.station:
-                # Tray was moved from another station, now being verified
-                # This means it's verified by both stations
-                update_tray_history(db, tray, "IN_VERIFY_BOTH_STATIONS", old_station, scan.station)
+                tray.pending_verification_from = None
+                update_tray_history(db, tray, "IN_VERIFY", old_station, scan.station)
             else:
+                # Reset verify về false (scan lại, hoặc IN vào cùng station, hoặc không có pending)
+                tray.verified_by_etf = "false"
+                tray.verified_by_mtf = "false"
+                tray.pending_verification_from = None
                 update_tray_history(db, tray, "IN", old_station, scan.station)
         else:
-            # New tray
+            # New tray - không verify
             tray = Tray(
                 serial_number=scan.serial_number,
                 current_station=scan.station,
-                verified_by_etf="true" if scan.station == "ETF" else "false",
-                verified_by_mtf="true" if scan.station == "MTF" else "false"
+                verified_by_etf="false",
+                verified_by_mtf="false",
+                pending_verification_from=None
             )
             update_tray_history(db, tray, "IN", None, scan.station)
             db.add(tray)
@@ -177,11 +198,12 @@ async def scan_out(action: TrayOutAction, db: Session = Depends(get_db)):
             raise HTTPException(status_code=400, detail="Cannot delete non-existent tray")
         
         tray = Tray(
-            serial_number=action.serial_number,
-            current_station=action.to_station,
-            verified_by_etf="true" if action.to_station == "ETF" else "false",
-            verified_by_mtf="true" if action.to_station == "MTF" else "false"
-        )
+                serial_number=action.serial_number,
+                current_station=action.to_station,
+                verified_by_etf="false",
+                verified_by_mtf="false",
+                pending_verification_from=None
+            )
         update_tray_history(db, tray, "OUT_CREATED_AT", action.from_station, action.to_station)
         db.add(tray)
         db.commit()
@@ -198,11 +220,10 @@ async def scan_out(action: TrayOutAction, db: Session = Depends(get_db)):
         tray.current_station = action.to_station if action.to_station else old_station
         
         if action.to_station:
-            if action.to_station == "ETF":
-                tray.verified_by_etf = "true"
-            elif action.to_station == "MTF":
-                tray.verified_by_mtf = "true"
-            
+            # Reset verify và set pending_verification_from
+            tray.verified_by_etf = "false"
+            tray.verified_by_mtf = "false"
+            tray.pending_verification_from = old_station  # Đã OUT từ old_station, chờ IN vào action.to_station để verify
             update_tray_history(db, tray, f"OUT_MOVED_FROM_{old_station}", old_station, action.to_station)
         else:
             # Delete
@@ -222,15 +243,14 @@ async def scan_out(action: TrayOutAction, db: Session = Depends(get_db)):
             await manager.broadcast({"type": "tray_deleted", "serial_number": action.serial_number})
             return {"success": True, "action": "deleted"}
         else:
-            # Move to another station
+            # Move to another station - OUT từ from_station
             old_station = tray.current_station
             tray.current_station = action.to_station
             
-            # Mark as moved from old station (don't mark as verified yet, wait for IN scan)
-            if action.to_station == "ETF":
-                pass
-            elif action.to_station == "MTF":
-                pass
+            # Reset verify và set pending_verification_from để chờ IN vào action.to_station
+            tray.verified_by_etf = "false"
+            tray.verified_by_mtf = "false"
+            tray.pending_verification_from = action.from_station  # Đã OUT từ from_station, chờ IN vào action.to_station để verify
             
             # Mark in history as moved from old station
             update_tray_history(db, tray, f"OUT_MOVED_FROM_{old_station}", old_station, action.to_station)
@@ -285,12 +305,13 @@ async def confirm_rescan(request: RescanRequest, db: Session = Depends(get_db)):
     for sn in unique_sns:
         tray = db.query(Tray).filter(Tray.serial_number == sn).first()
         if not tray:
-            # Create new tray
+            # Create new tray - không verify
             tray = Tray(
                 serial_number=sn,
                 current_station=request.station,
-                verified_by_etf="true" if request.station == "ETF" else "false",
-                verified_by_mtf="true" if request.station == "MTF" else "false"
+                verified_by_etf="false",
+                verified_by_mtf="false",
+                pending_verification_from=None
             )
             update_tray_history(db, tray, "RESCAN_ADDED", None, request.station)
             db.add(tray)
@@ -299,11 +320,10 @@ async def confirm_rescan(request: RescanRequest, db: Session = Depends(get_db)):
             old_station = tray.current_station
             tray.current_station = request.station
             
-            # Update verification status
-            if request.station == "ETF":
-                tray.verified_by_etf = "true"
-            elif request.station == "MTF":
-                tray.verified_by_mtf = "true"
+            # Reset verify vì rescan là action khác, không phải OUT -> IN flow
+            tray.verified_by_etf = "false"
+            tray.verified_by_mtf = "false"
+            tray.pending_verification_from = None
             
             # Only update history if station actually changed
             if old_station != request.station:
